@@ -1,0 +1,5 @@
+C:\Users\al3xd\Documents\Vsc\Virus-Sein\obj\Debug\net10.0\Virus-Sein.GeneratedMSBuildEditorConfig.editorconfig
+C:\Users\al3xd\Documents\Vsc\Virus-Sein\obj\Debug\net10.0\Virus-Sein.AssemblyInfoInputs.cache
+C:\Users\al3xd\Documents\Vsc\Virus-Sein\obj\Debug\net10.0\Virus-Sein.AssemblyInfo.cs
+C:\Users\al3xd\Documents\Vsc\Virus-Sein\obj\Debug\net10.0\Virus-Sein.csproj.CoreCompileInputs.cache
+C:\Users\al3xd\Documents\Vsc\Virus-Sein\obj\Debug\net10.0\Virus-Sein.sourcelink.json

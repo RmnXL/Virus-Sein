@@ -1,0 +1,2 @@
+C:\Users\al3xd\Documents\Vsc\Virus-Sein\bin\Release\net10.0\win-x64\publish\Virus-Sein.pdb
+C:\Users\al3xd\Documents\Vsc\Virus-Sein\bin\Release\net10.0\win-x64\publish\Virus-Sein.exe
